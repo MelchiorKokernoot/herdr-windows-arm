@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Adapted from the Windows ARM fork's WSL probe. Only save a verified guest path.
 param([Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Distro)
 $ErrorActionPreference = 'Stop'
@@ -12,7 +13,32 @@ $core = "$guestHome/.local/bin/herdr-core"
 wsl.exe -d $Distro --cd '~' -e test -x $core
 if ($LASTEXITCODE -eq 1) {
     Write-Host "Installing the Linux core in $Distro..."
-    wsl.exe -d $Distro --cd '~' -e bash -c 'set -e; installer=$(curl -fsSL https://releases.herdr.dev/core/install.sh); sh <<< $installer'
+    # Encode the script so Windows argument quoting cannot change the shell program.
+    $script = @'
+set -eu
+arch=$(uname -m)
+case "$arch" in
+    aarch64) hash=7ea2d4a3ed1d5b8b93331f72666aabf6e219dc73c1791a84ab4ff4a6ef93483d ;;
+    x86_64) hash=c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d ;;
+    *) echo "Unsupported WSL architecture: $arch" >&2; exit 1 ;;
+esac
+bin="$HOME/.local/bin"
+mkdir -p "$bin"
+tmp=$(mktemp -d "$bin/.herdr.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+curl --proto '=https' -fsSL "https://releases.herdr.dev/core/0.1.23/herdr-core-linux-$arch.tar.gz" -o core.tar.gz
+echo "$hash  core.tar.gz" | sha256sum -c -
+tar -xzf core.tar.gz
+chmod 755 herdr-core
+./herdr-core --version
+ln herdr-core "$bin/herdr-core"
+if ! command -v hc >/dev/null && [ ! -e "$bin/hc" ] && [ ! -L "$bin/hc" ]; then
+    ln -s herdr-core "$bin/hc"
+fi
+'@
+    $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script.Replace("`r", "")))
+    wsl.exe -d $Distro --cd '~' -e bash -c 'set -eo pipefail; base64 -d <<< $1 | bash' bash $payload
     if ($LASTEXITCODE) { throw "Core installation failed in $Distro." }
 } elseif ($LASTEXITCODE) { throw "Could not check $core in $Distro." }
 wsl.exe -d $Distro --cd '~' -e $core --version

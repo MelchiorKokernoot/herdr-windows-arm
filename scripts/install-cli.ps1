@@ -1,4 +1,5 @@
-# Adapted from herdrdev/herdr (Apache-2.0). Retry the stable manifest via GitHub.
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from herdrdev/herdr (Apache-2.0). Pin the stable Windows archive and verify it before extraction.
 [CmdletBinding()]
 param(
     [string]$Channel = $env:HERDR_CHANNEL,
@@ -196,63 +197,6 @@ public static extern System.IntPtr SendMessageTimeout(
     ) | Out-Null
 }
 
-function Get-ManifestAsset {
-    param(
-        [object]$Manifest,
-        [string]$Target
-    )
-
-    $property = $Manifest.assets.PSObject.Properties[$Target]
-    if ($null -eq $property) {
-        throw "Release manifest does not include a binary for $Target."
-    }
-
-    $sha256 = $null
-    $shaMapProperty = $Manifest.PSObject.Properties["sha256"]
-    if ($null -ne $shaMapProperty -and $null -ne $shaMapProperty.Value) {
-        $targetShaProperty = $shaMapProperty.Value.PSObject.Properties[$Target]
-        if ($null -ne $targetShaProperty -and -not [string]::IsNullOrWhiteSpace([string]$targetShaProperty.Value)) {
-            $sha256 = [string]$targetShaProperty.Value
-        }
-    }
-
-    $asset = $property.Value
-    if ($asset -is [string]) {
-        $url = [string]$asset
-        return [PSCustomObject]@{
-            Url = $url
-            Sha256 = $sha256
-            Format = if ($url.EndsWith(".zip", [System.StringComparison]::OrdinalIgnoreCase)) { "zip" } else { "exe" }
-        }
-    }
-
-    $urlProperty = $asset.PSObject.Properties["url"]
-    if ($null -eq $urlProperty -or [string]::IsNullOrWhiteSpace([string]$urlProperty.Value)) {
-        throw "Release manifest asset $Target is missing a URL."
-    }
-
-    $url = [string]$urlProperty.Value
-    $formatProperty = $asset.PSObject.Properties["format"]
-    $format = if ($null -eq $formatProperty -or [string]::IsNullOrWhiteSpace([string]$formatProperty.Value)) {
-        if ($url.EndsWith(".zip", [System.StringComparison]::OrdinalIgnoreCase)) { "zip" } else { "exe" }
-    } else {
-        [string]$formatProperty.Value
-    }
-    if ($format -notin @("zip", "exe")) {
-        throw "Release manifest asset $Target has unsupported format '$format'."
-    }
-    $shaProperty = $asset.PSObject.Properties["sha256"]
-    if ($null -ne $shaProperty -and -not [string]::IsNullOrWhiteSpace([string]$shaProperty.Value)) {
-        $sha256 = [string]$shaProperty.Value
-    }
-
-    return [PSCustomObject]@{
-        Url = $url
-        Sha256 = $sha256
-        Format = $format
-    }
-}
-
 function Invoke-CurlDownload {
     param(
         [string]$Uri,
@@ -311,24 +255,6 @@ function ConvertTo-ManifestObject {
     }
 
     return $json | ConvertFrom-Json
-}
-
-function Get-RemoteManifest {
-    param([string]$Uri)
-
-    $manifestPath = Join-Path ([System.IO.Path]::GetTempPath()) ("herdr-manifest-" + [System.Guid]::NewGuid().ToString("N") + ".json")
-    try {
-        try {
-            Invoke-CurlDownload -Uri $Uri -Destination $manifestPath
-        } catch {
-            if ($Uri -cne "https://herdr.dev/latest.json") { throw }
-            Write-WarningStep "Cannot download $Uri. Trying the official Herdr repository on GitHub."
-            Invoke-CurlDownload -Uri "https://raw.githubusercontent.com/herdrdev/herdr/master/distribution/latest.json" -Destination $manifestPath
-        }
-        return ConvertTo-ManifestObject -Manifest ([System.IO.File]::ReadAllText($manifestPath))
-    } finally {
-        Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
-    }
 }
 
 function Test-FileDigest {
@@ -673,25 +599,6 @@ function Remove-OldReleases {
     }
 }
 
-function Resolve-HerdrVersion {
-    param(
-        [object]$Manifest,
-        [string]$SelectedChannel
-    )
-
-    if ($SelectedChannel -eq "preview") {
-        if ([string]::IsNullOrWhiteSpace([string]$Manifest.base_version) -or [string]::IsNullOrWhiteSpace([string]$Manifest.build_id)) {
-            throw "Preview manifest is missing base_version or build_id."
-        }
-        return "$($Manifest.base_version)-preview.$($Manifest.build_id)"
-    }
-
-    if ([string]::IsNullOrWhiteSpace([string]$Manifest.version)) {
-        throw "Stable manifest is missing version."
-    }
-    return [string]$Manifest.version
-}
-
 if ($env:OS -ne "Windows_NT") {
     Write-Error "install.ps1 supports Windows only. Use install.sh on Linux or macOS."
     exit 1
@@ -705,11 +612,9 @@ if (-not [Environment]::Is64BitOperatingSystem) {
 $architecture = [System.Runtime.InteropServices.RuntimeInformation,mscorlib]::OSArchitecture.ToString()
 switch ($architecture) {
     "X64" {
-        $target = "windows-x86_64"
         $targetTriple = "x86_64-pc-windows-msvc"
     }
     "Arm64" {
-        $target = "windows-x86_64"
         $targetTriple = "x86_64-pc-windows-msvc"
         Write-Step "Windows ARM64 detected; installing the x86_64 build under Windows emulation."
     }
@@ -778,48 +683,20 @@ if ($useLocalPackage) {
             }
             $Channel = $detectedChannel
             Write-Step "Preserving existing Herdr $Channel channel"
-        } elseif (-not [string]::IsNullOrWhiteSpace($ManifestUrl) -and $ManifestUrl -match "/preview\.json$") {
-            $Channel = "preview"
         } else {
             $Channel = "stable"
         }
     }
 
-    if ([string]::IsNullOrWhiteSpace($ManifestUrl)) {
-        $ManifestUrl = if ($Channel -eq "preview") {
-            "https://herdr.dev/preview.json"
-        } else {
-            "https://herdr.dev/latest.json"
-        }
+    if ($Channel -ne "stable" -or $ManifestUrl -or $ExpectedBuildId) {
+        throw "This installer pins stable Herdr. Use the upstream installer for preview or custom manifests."
     }
-
-    Write-Step "Fetching Herdr $Channel manifest"
-    $manifest = Get-RemoteManifest -Uri $ManifestUrl
-    $manifestChannelProperty = $manifest.PSObject.Properties["channel"]
-    if (-not $channelWasExplicit -and $null -ne $manifestChannelProperty -and [string]$manifestChannelProperty.Value -eq "preview") {
-        $Channel = "preview"
+    $versionIdentity = "0.9.5"
+    $asset = [PSCustomObject]@{
+        Url = "https://github.com/herdrdev/herdr/releases/download/v$versionIdentity/herdr-windows-x86_64.zip"
+        Sha256 = "d2c6c9c971c43a0bfdde8c692a9a1a7a45c3e4807cd01ae45662b4734fac1cbf"
+        Format = "zip"
     }
-    $assetsProperty = $manifest.PSObject.Properties["assets"]
-    $assetProperty = if ($null -eq $assetsProperty) {
-        $null
-    } else {
-        $assetsProperty.Value.PSObject.Properties[$target]
-    }
-    if ($null -eq $assetProperty -and
-        -not $channelWasExplicit -and
-        $Channel -eq "stable" -and
-        $ManifestUrl -match "/latest\.json$") {
-        Write-WarningStep "The stable manifest does not include Windows yet; using preview during the stable-channel rollout."
-        $Channel = "preview"
-        $ManifestUrl = $ManifestUrl.Substring(0, $ManifestUrl.Length - "latest.json".Length) + "preview.json"
-        Write-Step "Fetching Herdr preview manifest"
-        $manifest = Get-RemoteManifest -Uri $ManifestUrl
-    }
-    $asset = Get-ManifestAsset -Manifest $manifest -Target $target
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedBuildId) -and [string]$manifest.build_id -ne $ExpectedBuildId) {
-        throw "Preview manifest changed while updating. Expected build $ExpectedBuildId but found $($manifest.build_id). Run herdr update again."
-    }
-    $versionIdentity = Resolve-HerdrVersion -Manifest $manifest -SelectedChannel $Channel
 }
 $safeVersionIdentity = $versionIdentity -replace '[^0-9A-Za-z._-]', '-'
 $releaseName = "$safeVersionIdentity-$targetTriple"

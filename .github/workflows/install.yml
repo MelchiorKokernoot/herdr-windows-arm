@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      test_alert:
+        description: Send a public test issue mentioning the maintainer
+        type: boolean
+        default: false
   schedule:
     - cron: '23 5 * * 1'
 
@@ -20,6 +25,9 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           persist-credentials: false
+      - name: Verify bootstrap hashes and embedded license
+        shell: powershell
+        run: .\tests\integrity.ps1
       - name: Install and reinstall official releases
         shell: powershell
         run: |
@@ -44,3 +52,58 @@ jobs:
       - name: Test settings and rollback with simulated WSL commands
         shell: powershell
         run: .\tests\wsl.ps1
+
+  wsl:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - uses: Vampire/setup-wsl@f40fb59d850112c9a292b0218bca8271305b9127 # v5.0.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: '2'
+          additional-packages: curl
+          use-cache: false
+      - name: Verify the desktop app can discover and execute the Ubuntu core
+        shell: powershell
+        run: |
+          $env:HERDR_APP_HOME = Join-Path $env:RUNNER_TEMP 'Herdr WSL'
+          .\install.ps1 -Distro Ubuntu-24.04
+          $settings = Get-Content "$env:HERDR_APP_HOME\settings.json" -Raw | ConvertFrom-Json
+          if ($settings.wsl -ne 'Ubuntu-24.04' -or !$settings.core) { throw 'WSL settings missing' }
+          $version = wsl.exe -d $settings.wsl -e $settings.core --version
+          if ($LASTEXITCODE -or $version -ne 'hc 0.1.23') { throw "Unexpected guest core: $version" }
+          .\scripts\setup-wsl.ps1 -Distro Ubuntu-24.04
+          if (Test-Path "$env:HERDR_APP_HOME\*.bak") { throw 'Reinstallation rewrote settings' }
+
+  notify:
+    needs: [install, wsl]
+    if: >-
+      always() && github.repository == 'MelchiorKokernoot/herdr-windows-arm' &&
+      ((github.event_name == 'schedule' && contains(needs.*.result, 'failure')) ||
+       (github.event_name == 'workflow_dispatch' && inputs.test_alert))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Notify the maintainer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INSTALL: ${{ needs.install.result }}
+          WSL: ${{ needs.wsl.result }}
+        run: |
+          title='Weekly Herdr installation failed'
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then title='Herdr alert delivery test'; fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          body="@MelchiorKokernoot [View run]($url) · Windows ARM64 — $INSTALL · WSL 2 — $WSL"
+          number=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body" --assignee MelchiorKokernoot
+          fi
