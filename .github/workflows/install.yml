@@ -1,0 +1,46 @@
+name: Windows ARM64
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 5 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - name: Install and reinstall official releases
+        shell: powershell
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw 'Expected native ARM64 PowerShell' }
+          $originalArch = $env:PROCESSOR_ARCHITEW6432
+          $core = "$env:LOCALAPPDATA\Programs\herdr-core\herdr-core.exe"
+          if (Test-Path $core) { throw 'Expected a clean runner' }
+          foreach ($attempt in 1, 2) {
+            .\install.ps1
+            if ($env:PROCESSOR_ARCHITEW6432 -ne $originalArch) { throw 'Architecture override leaked' }
+            herdr.exe --version
+            if ($LASTEXITCODE) { throw 'CLI failed to start' }
+            $exe = (Get-Command herdr-app.exe -CommandType Application).Source
+            $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Herdr.lnk'
+            if ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $exe) {
+              throw 'Invalid Start menu shortcut'
+            }
+            $probe = Start-Process $exe -ArgumentList '--version' -Wait -PassThru
+            if ($probe.ExitCode -ne 0) { throw 'Installed app failed to start' }
+            if ((& $core --version) -notmatch '^hc ' -or $LASTEXITCODE) { throw 'Invalid core' }
+          }
+      - name: Test settings and rollback with simulated WSL commands
+        shell: powershell
+        run: .\tests\wsl.ps1
